@@ -1,5 +1,6 @@
 {
  "active": true,
+ "announced": "2026-12-19",
  "fetch_fails": 0,
  "first_fail_alert": true,
  "parse_alert": false,
@@ -59,6 +60,7 @@
   ]
  },
  "pic_since": "2026-12-19",
+ "pic_time": {},
  "schedule": {
   "2026-12-18": [
    [
