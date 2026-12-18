@@ -36,6 +36,8 @@ PAGE_INTERVAL = timedelta(minutes=float(os.environ.get("PAGE_INTERVAL_MIN") or 0
 STATE_FILE = os.environ.get("STATE_FILE") or os.path.join(HERE, "state.json")
 ADDRESS_FILE = os.environ.get("ADDRESS_FILE") or os.path.join(HERE, "address.json")
 QUIET = (os.environ.get("QUIET") or "").strip() not in ("", "0")
+INFOGRAPHIC = (os.environ.get("INFOGRAPHIC") or "1").strip() not in ("", "0")
+PREVIEW_DIR = os.environ.get("PREVIEW_DIR")  # для --dry-run: куди зберігати картинки
 
 LOOKAHEAD = timedelta(minutes=10)   # якщо подія ось-ось, чекаємо її всередині запуску
 MAX_RUNTIME = timedelta(minutes=14)
@@ -209,6 +211,155 @@ def key(kind, dt):
     return "%s|%s" % (kind, dt.strftime("%Y-%m-%dT%H:%M"))
 
 
+# ---------- інфографіка ----------
+
+WEEKDAYS_UA = ["понеділок", "вівторок", "середа", "четвер", "п'ятниця", "субота", "неділя"]
+FONT_DIRS = [HERE, os.path.join(HERE, "fonts"), "/usr/share/fonts/truetype/dejavu",
+             "/usr/share/fonts/dejavu", "/data/data/com.termux/files/usr/share/fonts",
+             "/system/fonts", "C:\\Windows\\Fonts"]
+FONT_FILES = {
+    False: ["DejaVuSans.ttf", "NotoSans-Regular.ttf", "LiberationSans-Regular.ttf", "arial.ttf"],
+    True: ["DejaVuSans-Bold.ttf", "NotoSans-Bold.ttf", "LiberationSans-Bold.ttf", "arialbd.ttf"],
+}
+COL_BG, COL_TEXT, COL_MUTED = (255, 255, 255), (31, 41, 51), (107, 114, 128)
+COL_OFF, COL_ON = (229, 72, 77), (70, 167, 88)
+
+
+def _font_path(bold):
+    for d in FONT_DIRS:
+        for name in FONT_FILES[bold]:
+            path = os.path.join(d, name)
+            if os.path.isfile(path):
+                return path
+    return None
+
+
+def fmt_duration(minutes):
+    h, m = divmod(int(minutes), 60)
+    if h and m:
+        return "%d год %d хв" % (h, m)
+    return "%d год" % h if h else "%d хв" % m
+
+
+def _to_min(t):
+    return int(t[:2]) * 60 + int(t[3:])
+
+
+def _complement(ivs):
+    out, cur = [], 0
+    for a, b in ivs:
+        a, b = _to_min(a), _to_min(b)
+        if a > cur:
+            out.append((cur, a))
+        cur = max(cur, b)
+    if cur < 1440:
+        out.append((cur, 1440))
+    return [["%02d:%02d" % divmod(a, 60), "%02d:%02d" % divmod(b, 60)] for a, b in out]
+
+
+def render_day(iso, ivs, queues=None, updated=None):
+    """Кругова інфографіка доби (PNG). None, якщо немає Pillow або шрифту."""
+    if not INFOGRAPHIC:
+        return None
+    try:
+        from PIL import Image, ImageDraw, ImageFont
+    except ImportError:
+        return None
+    reg, bold = _font_path(False), _font_path(True) or _font_path(False)
+    if not reg:
+        return None
+    import io
+    import math as m
+
+    S = 2                                   # малюємо вдвічі більшим і зменшуємо - гладкі краї
+    W, H = 1080, 1700                       # висоту обріжемо під вміст
+    img = Image.new("RGB", (W * S, H * S), COL_BG)
+    dr = ImageDraw.Draw(img)
+
+    def font(size, b=False):
+        return ImageFont.truetype(bold if b else reg, int(size * S))
+
+    def text(xy, s, f, fill, anchor="mm"):
+        dr.text((xy[0] * S, xy[1] * S), s, font=f, fill=fill, anchor=anchor)
+
+    off_min = [(_to_min(a), _to_min(b)) for a, b in ivs]
+
+    def is_off(t0, t1):
+        cover = sum(max(0, min(b, t1) - max(a, t0)) for a, b in off_min)
+        return cover * 2 >= (t1 - t0)
+
+    cx, cy, R, r = 540, 610, 420, 262
+    text((cx, 62), "ГРАФІК ВІДКЛЮЧЕНЬ СВІТЛА", font(30, True), COL_MUTED)
+
+    # 48 півгодинних секторів, 00:00 угорі, за годинниковою стрілкою
+    box = [(cx - R) * S, (cy - R) * S, (cx + R) * S, (cy + R) * S]
+    for i in range(48):
+        a0 = -90 + i * 7.5
+        col = COL_OFF if is_off(i * 30, i * 30 + 30) else COL_ON
+        dr.pieslice(box, a0, a0 + 7.5 + 0.3, fill=col)
+    for i in range(48):                     # роздільники: години товсті, півгодини тонкі
+        ang = m.radians(-90 + i * 7.5)
+        w = 5 if i % 2 == 0 else 2
+        dr.line([((cx + r * m.cos(ang)) * S, (cy + r * m.sin(ang)) * S),
+                 ((cx + (R + 2) * m.cos(ang)) * S, (cy + (R + 2) * m.sin(ang)) * S)],
+                fill=COL_BG, width=w * S)
+    dr.ellipse([(cx - r) * S, (cy - r) * S, (cx + r) * S, (cy + r) * S], fill=COL_BG)
+
+    # підписи годин зовні кола
+    for hgt in range(24):
+        ang = m.radians(-90 + hgt * 15)
+        lx, ly = cx + (R + 40) * m.cos(ang), cy + (R + 40) * m.sin(ang)
+        major = hgt % 6 == 0
+        text((lx, ly), str(hgt), font(30 if major else 26, major), COL_TEXT if major else COL_MUTED)
+
+    # центр
+    d = date.fromisoformat(iso)
+    text((cx, cy - 110), WEEKDAYS_UA[d.weekday()], font(34), COL_MUTED)
+    text((cx, cy - 50), "%d %s" % (d.day, MONTHS[d.month - 1]), font(66, True), COL_TEXT)
+    if queues:
+        text((cx, cy + 25), "черга " + ", ".join(queues), font(42, True), COL_TEXT)
+    total_off = sum(b - a for a, b in off_min)
+    if total_off:
+        text((cx, cy + 92), "без світла " + fmt_duration(total_off), font(34, True), COL_OFF)
+    else:
+        text((cx, cy + 92), "відключень немає", font(34, True), COL_ON)
+
+    # легенда з інтервалами
+    def legend(y, col, title, items):
+        dr.rounded_rectangle([90 * S, (y - 16) * S, 122 * S, (y + 16) * S], radius=6 * S, fill=col)
+        text((140, y), title, font(32, True), COL_TEXT, anchor="lm")
+        f = font(31)
+        x0, x, yy = 140, 140 + dr.textlength(title + "  ", font=font(32, True)) / S, y
+        for k, it in enumerate(items or ["—"]):
+            piece = it + ("," if k < len(items) - 1 else "")
+            wpx = dr.textlength(piece + " ", font=f) / S
+            if x + wpx > W - 70:
+                x, yy = x0, yy + 46
+            text((x, yy), piece, f, COL_TEXT, anchor="lm")
+            x += wpx
+        return yy
+
+    off_txt = ["%s–%s" % (a, b) for a, b in ivs]
+    on_txt = ["%s–%s" % (a, b) for a, b in _complement(ivs)]
+    y = legend(1135, COL_OFF, "Немає світла:", off_txt)
+    y = legend(y + 62, COL_ON, "Світло є:", on_txt)
+    H = int(y + 110)
+
+    foot = "energy.uz.gov.ua"
+    if updated:
+        try:
+            u = datetime.fromisoformat(updated)
+            foot += "  ·  оновлено %s" % u.strftime("%d.%m о %H:%M")
+        except ValueError:
+            pass
+    text((cx, H - 34), foot, font(24), COL_MUTED)
+
+    img = img.crop((0, 0, W * S, H * S)).resize((W, H), Image.LANCZOS)
+    buf = io.BytesIO()
+    img.save(buf, "PNG")
+    return buf.getvalue()
+
+
 class Bot:
     def __init__(self, dry):
         self.dry = dry
@@ -241,6 +392,58 @@ class Bot:
                 time.sleep(3)
         # не друкуємо URL: у ньому токен
         raise RuntimeError("Telegram не прийняв повідомлення: %s" % type(err).__name__)
+
+    def send_photo(self, png, caption, name="schedule"):
+        """Картинка з підписом. False - не вдалося (тоді краще надіслати текстом)."""
+        caption = caption[:1000]
+        if self.dry or not QUIET:
+            print("--- картинка %s (%d КБ) з підписом ---\n%s\n" % (name, len(png) // 1024, caption),
+                  flush=True)
+        else:
+            print("Надсилаю картинку (%d КБ)" % (len(png) // 1024), flush=True)
+        if self.dry:
+            if PREVIEW_DIR:
+                os.makedirs(PREVIEW_DIR, exist_ok=True)
+                with open(os.path.join(PREVIEW_DIR, name + ".png"), "wb") as f:
+                    f.write(png)
+            return True
+        boundary = "----uzbot%d" % int(time.time() * 1000)
+        parts = []
+        for k, v in (("chat_id", self.chat), ("caption", caption)):
+            parts.append(("--%s\r\nContent-Disposition: form-data; name=\"%s\"\r\n\r\n%s\r\n"
+                          % (boundary, k, v)).encode("utf-8"))
+        parts.append(("--%s\r\nContent-Disposition: form-data; name=\"photo\"; filename=\"%s.png\"\r\n"
+                      "Content-Type: image/png\r\n\r\n" % (boundary, name)).encode("utf-8"))
+        parts.append(png)
+        parts.append(("\r\n--%s--\r\n" % boundary).encode("utf-8"))
+        req = urllib.request.Request(
+            "https://api.telegram.org/bot%s/sendPhoto" % self.token, data=b"".join(parts),
+            headers={"Content-Type": "multipart/form-data; boundary=%s" % boundary})
+        for attempt in range(3):
+            try:
+                with urllib.request.urlopen(req, timeout=60) as r:
+                    r.read()
+                return True
+            except Exception as e:  # noqa
+                print("Не вдалося надіслати картинку: %s" % type(e).__name__, flush=True)
+                time.sleep(3)
+        return False
+
+
+def _render_safe(iso, ivs, cur):
+    try:
+        return render_day(iso, ivs, cur.get("queues"), cur.get("updated"))
+    except Exception as e:  # noqa - малюнок не повинен ламати сповіщення
+        print("Не вдалося намалювати інфографіку: %s" % safe(e, 120), flush=True)
+        return None
+
+
+def send_day(bot, iso, ivs, caption, cur, state):
+    """Графік доби: картинка з підписом, а якщо не вийшло - текстом."""
+    png = _render_safe(iso, ivs, cur)
+    if not (png and bot.send_photo(png, caption, name="grafik-" + iso)):
+        bot.send(caption)
+    state.setdefault("pic_sent", {})[iso] = ivs
 
 
 # ---------- адреса ----------
@@ -444,8 +647,6 @@ def check_site(state, bot, now, fixture):
             lines.append("\n🚨 В області екстрені відключення, графіки зараз не діють.")
         elif cur["mode"] == "queue_emergency":
             lines.append("\n🚨 Графік зараз не діє через екстрене відключення.")
-        for d in sorted(new_sched):
-            lines.append("\n📅 %s:\n%s" % (fmt_day(d), fmt_ivs(new_sched[d])))
         if not new_sched:
             lines.append("\nГрафіка на сьогодні й завтра для цієї адреси поки немає.")
         if cur["rem_only"]:
@@ -454,6 +655,8 @@ def check_site(state, bot, now, fixture):
         if cur["address"]:
             lines.append("\n" + address_msg(cur["address"]))
         bot.send("\n".join(lines))
+        for d in sorted(new_sched):
+            send_day(bot, d, new_sched[d], "📅 %s:\n%s" % (fmt_day(d), fmt_ivs(new_sched[d])), cur, state)
     else:
         old_sched = {d: v for d, v in (prev.get("schedule") or {}).items() if d >= today}
         if prev.get("mode") != cur["mode"]:
@@ -477,13 +680,30 @@ def check_site(state, bot, now, fixture):
                 bot.send("✅ Аварійне відключення за вашою адресою завершено (за даними сайту).")
         for d in sorted(set(old_sched) | set(new_sched)):
             if d not in old_sched:
-                bot.send("📅 Графік на %s:\n%s" % (fmt_day(d), fmt_ivs(new_sched[d])))
+                send_day(bot, d, new_sched[d],
+                         "📅 Графік на %s:\n%s" % (fmt_day(d), fmt_ivs(new_sched[d])), cur, state)
             elif d not in new_sched:
                 bot.send("⚠️ Графік на %s прибрали з сайту. Сповіщення за ним вимкнено, "
                          "перевірте вручну:\n%s" % (fmt_day(d), SITE_URL))
             elif old_sched[d] != new_sched[d]:
-                bot.send("⚠️ Графік на %s ЗМІНЕНО\n\nБуло:\n%s\n\nСтало:\n%s"
-                         % (fmt_day(d), fmt_ivs(old_sched[d]), fmt_ivs(new_sched[d])))
+                send_day(bot, d, new_sched[d], "⚠️ Графік на %s ЗМІНЕНО\n\nБуло:\n%s\n\nСтало:\n%s"
+                         % (fmt_day(d), fmt_ivs(old_sched[d]), fmt_ivs(new_sched[d])), cur, state)
+
+    # картинка для кожного дня один раз, зокрема для днів, відомих ще до появи інфографіки
+    # (з сьогодні, а якщо вже вечір - із завтра)
+    if "pic_since" not in state:
+        state["pic_since"] = (now.date() + timedelta(days=1 if now.hour >= 18 else 0)).isoformat()
+    pics = state.setdefault("pic_sent", {})
+    for d in sorted(new_sched):
+        if d < state["pic_since"] or pics.get(d) == new_sched[d]:
+            continue
+        png = _render_safe(d, new_sched[d], cur)
+        if png and not bot.send_photo(png, "📅 Графік на %s:\n%s" % (fmt_day(d), fmt_ivs(new_sched[d])),
+                                      name="grafik-" + d):
+            continue            # Telegram не прийняв - спробуємо наступного запуску
+        pics[d] = new_sched[d]
+    yday_iso = (now.date() - timedelta(days=1)).isoformat()
+    state["pic_sent"] = {d: v for d, v in pics.items() if d >= yday_iso}
 
     # давно не оновлювався? дні тижня тоді можуть бути з минулого тижня
     if cur["updated"]:
