@@ -17,9 +17,32 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
-      - uses: actions/checkout@v5
+      - name: Завантажити репозиторій
+        id: co1
+        continue-on-error: true
+        uses: actions/checkout@v5
         with:
           ref: main
+
+      - name: Пауза перед повтором
+        if: steps.co1.outcome == 'failure'
+        run: sleep 30
+
+      - name: Завантажити репозиторій (повтор)
+        if: steps.co1.outcome == 'failure'
+        uses: actions/checkout@v5
+        with:
+          ref: main
+
+      - name: Python
+        continue-on-error: true
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      - name: Встановити Pillow (для картинок)
+        continue-on-error: true
+        run: python3 -m pip install --quiet --disable-pip-version-check pillow
 
       - name: Перевірити графік і надіслати сповіщення
         env:
@@ -30,7 +53,7 @@ jobs:
         run: python3 watch.py
 
       - name: Зберегти стан
-        if: always()
+        if: always() && hashFiles('watch.py') != ''
         run: |
           git config user.name "blackout-bot"
           git config user.email "blackout-bot@users.noreply.github.com"
