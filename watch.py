@@ -13,6 +13,8 @@
   WARN_MINUTES       - за скільки хвилин попереджати, типово 10
   PAGE_INTERVAL_MIN  - як часто опитувати сайт, хв (типово 0 = щоразу)
   STATE_FILE, ADDRESS_FILE - шляхи до файлів стану та адреси
+  ADDRESS_JSON       - адреса одним рядком JSON (замість файлу, для GitHub)
+  QUIET              - 1 = не друкувати текст повідомлень у журнал (публічні логи)
 """
 import argparse
 import json
@@ -33,6 +35,7 @@ WARN_MINUTES = int(os.environ.get("WARN_MINUTES") or 10)
 PAGE_INTERVAL = timedelta(minutes=float(os.environ.get("PAGE_INTERVAL_MIN") or 0))
 STATE_FILE = os.environ.get("STATE_FILE") or os.path.join(HERE, "state.json")
 ADDRESS_FILE = os.environ.get("ADDRESS_FILE") or os.path.join(HERE, "address.json")
+QUIET = (os.environ.get("QUIET") or "").strip() not in ("", "0")
 
 LOOKAHEAD = timedelta(minutes=10)   # якщо подія ось-ось, чекаємо її всередині запуску
 MAX_RUNTIME = timedelta(minutes=14)
@@ -210,7 +213,10 @@ class Bot:
     def send(self, text):
         if len(text) > MAX_MSG:
             text = text[:MAX_MSG] + "\n…"
-        print("--- повідомлення ---\n%s\n" % text, flush=True)
+        if QUIET and not self.dry:
+            print("Надсилаю повідомлення (%d символів)" % len(text), flush=True)
+        else:
+            print("--- повідомлення ---\n%s\n" % text, flush=True)
         if self.dry:
             return
         data = urllib.parse.urlencode({
@@ -234,16 +240,20 @@ class Bot:
 
 def load_address():
     try:
-        with open(ADDRESS_FILE, encoding="utf-8") as f:
-            a = json.load(f)
+        raw = (os.environ.get("ADDRESS_JSON") or "").strip()
+        if raw:
+            a = json.loads(raw)
+        else:
+            with open(ADDRESS_FILE, encoding="utf-8") as f:
+                a = json.load(f)
         for k in ("region_id", "city", "street", "house"):
             if not a.get(k) and a.get(k) != 0:
                 raise ValueError(k)
         return a
     except FileNotFoundError:
         sys.exit("Адресу не вибрано. Запустіть: python watch.py --setup")
-    except (ValueError, json.JSONDecodeError):
-        sys.exit("Файл адреси пошкоджено. Запустіть: python watch.py --setup")
+    except (ValueError, TypeError, AttributeError):
+        sys.exit("Адресу записано неправильно. Перевірте ADDRESS_JSON або запустіть --setup")
 
 
 def addr_text(a):
@@ -374,7 +384,8 @@ def check_site(state, bot, now, fixture):
                 return
         except ValueError:
             pass
-    state["last_fetch"] = now.isoformat()
+    if PAGE_INTERVAL:
+        state["last_fetch"] = now.isoformat()
     addr = fixture["address"] if fixture else load_address()
 
     try:
