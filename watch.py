@@ -38,6 +38,11 @@ ADDRESS_FILE = os.environ.get("ADDRESS_FILE") or os.path.join(HERE, "address.jso
 QUIET = (os.environ.get("QUIET") or "").strip() not in ("", "0")
 INFOGRAPHIC = (os.environ.get("INFOGRAPHIC") or "1").strip() not in ("", "0")
 PREVIEW_DIR = os.environ.get("PREVIEW_DIR")  # для --dry-run: куди зберігати картинки
+QUIET_HOURS = (os.environ.get("QUIET_HOURS") or "23:00-07:00").strip()   # "off" - вимкнути
+ANNOUNCE_AT = (os.environ.get("ANNOUNCE_AT") or "20:00").strip()          # "off" - вимкнути
+CHARGE_MIN_HOURS = float(os.environ.get("CHARGE_MIN_HOURS") or 4)   # нагадувати перед довшими
+CHARGE_LEAD_MIN = int(os.environ.get("CHARGE_LEAD_MIN") or 60)      # за скільки хвилин
+WASH_MIN_HOURS = float(os.environ.get("WASH_MIN_HOURS") or 2)       # "довге" вікно зі світлом
 
 LOOKAHEAD = timedelta(minutes=10)   # якщо подія ось-ось, чекаємо її всередині запуску
 MAX_RUNTIME = timedelta(minutes=14)
@@ -161,6 +166,35 @@ def fmt_dt(dt, now, end=False):
     return "%d %s о %s" % (day.day, MONTHS[day.month - 1], hhmm)
 
 
+def _hhmm(text):
+    h, m_ = text.split(":")
+    return int(h) * 60 + int(m_)
+
+
+def in_quiet_hours(now):
+    if QUIET_HOURS.lower() in ("off", "0", "no", ""):
+        return False
+    try:
+        a, b = (_hhmm(x.strip()) for x in QUIET_HOURS.split("-"))
+    except ValueError:
+        return False
+    t = now.hour * 60 + now.minute
+    return (a <= t < b) if a < b else (t >= a or t < b)
+
+
+def announce_minutes():
+    if ANNOUNCE_AT.lower() in ("off", "0", "no", ""):
+        return None
+    try:
+        return _hhmm(ANNOUNCE_AT)
+    except ValueError:
+        return None
+
+
+def fmt_td(td):
+    return fmt_duration(int(round(td.total_seconds() / 60)))
+
+
 def parse_utc(s):
     try:
         return datetime.strptime(str(s)[:19], "%Y-%m-%dT%H:%M:%S") \
@@ -255,6 +289,22 @@ def _complement(ivs):
     if cur < 1440:
         out.append((cur, 1440))
     return [["%02d:%02d" % divmod(a, 60), "%02d:%02d" % divmod(b, 60)] for a, b in out]
+
+
+def day_text(header, ivs):
+    """Підпис до графіка доби: інтервали + скільки без світла + довгі вікна зі світлом."""
+    lines = [header, fmt_ivs(ivs), ""]
+    total = sum(_to_min(b) - _to_min(a) for a, b in ivs)
+    lines.append("⏱ Без світла: %s" % (fmt_duration(total) if total else "відключень немає"))
+    if ivs:
+        long_on = [(a, b) for a, b in _complement(ivs)
+                   if _to_min(b) - _to_min(a) >= WASH_MIN_HOURS * 60]
+        if long_on:
+            lines.append("🧺 Довгі вікна зі світлом: " + ", ".join(
+                "%s–%s (%s)" % (a, b, fmt_duration(_to_min(b) - _to_min(a))) for a, b in long_on))
+        else:
+            lines.append("🧺 Довгих вікон зі світлом (від %s) немає" % fmt_duration(WASH_MIN_HOURS * 60))
+    return "\n".join(lines)
 
 
 def render_day(iso, ivs, queues=None, updated=None):
@@ -365,20 +415,27 @@ class Bot:
         self.dry = dry
         self.token = os.environ.get("TELEGRAM_BOT_TOKEN", "")
         self.chat = os.environ.get("TELEGRAM_CHAT_ID", "")
+        self.now = lambda: datetime.now(TZ)
         if not dry and not (self.token and self.chat):
             sys.exit("Потрібні TELEGRAM_BOT_TOKEN і TELEGRAM_CHAT_ID")
 
-    def send(self, text):
+    def silent(self, loud=False):
+        return not loud and in_quiet_hours(self.now())
+
+    def send(self, text, loud=False):
         if len(text) > MAX_MSG:
             text = text[:MAX_MSG] + "\n…"
+        mute = self.silent(loud)
         if QUIET and not self.dry:
-            print("Надсилаю повідомлення (%d символів)" % len(text), flush=True)
+            print("Надсилаю повідомлення (%d символів)%s" % (len(text), " без звуку" if mute else ""),
+                  flush=True)
         else:
-            print("--- повідомлення ---\n%s\n" % text, flush=True)
+            print("--- повідомлення%s ---\n%s\n" % (" (без звуку)" if mute else "", text), flush=True)
         if self.dry:
             return
         data = urllib.parse.urlencode({
             "chat_id": self.chat, "text": text, "disable_web_page_preview": "true",
+            "disable_notification": "true" if mute else "false",
         }).encode()
         url = "https://api.telegram.org/bot%s/sendMessage" % self.token
         err = None
@@ -396,9 +453,10 @@ class Bot:
     def send_photo(self, png, caption, name="schedule"):
         """Картинка з підписом. False - не вдалося (тоді краще надіслати текстом)."""
         caption = caption[:1000]
+        mute = self.silent()
         if self.dry or not QUIET:
-            print("--- картинка %s (%d КБ) з підписом ---\n%s\n" % (name, len(png) // 1024, caption),
-                  flush=True)
+            print("--- картинка %s (%d КБ)%s з підписом ---\n%s\n"
+                  % (name, len(png) // 1024, " без звуку" if mute else "", caption), flush=True)
         else:
             print("Надсилаю картинку (%d КБ)" % (len(png) // 1024), flush=True)
         if self.dry:
@@ -409,7 +467,8 @@ class Bot:
             return True
         boundary = "----uzbot%d" % int(time.time() * 1000)
         parts = []
-        for k, v in (("chat_id", self.chat), ("caption", caption)):
+        for k, v in (("chat_id", self.chat), ("caption", caption),
+                     ("disable_notification", "true" if mute else "false")):
             parts.append(("--%s\r\nContent-Disposition: form-data; name=\"%s\"\r\n\r\n%s\r\n"
                           % (boundary, k, v)).encode("utf-8"))
         parts.append(("--%s\r\nContent-Disposition: form-data; name=\"photo\"; filename=\"%s.png\"\r\n"
@@ -441,7 +500,9 @@ def _render_safe(iso, ivs, cur):
 def send_day(bot, iso, ivs, caption, cur, state):
     """Графік доби: картинка з підписом, а якщо не вийшло - текстом."""
     png = _render_safe(iso, ivs, cur)
-    if not (png and bot.send_photo(png, caption, name="grafik-" + iso)):
+    if png and bot.send_photo(png, caption, name="grafik-" + iso):
+        state.setdefault("pic_time", {})[iso] = bot.now().isoformat()
+    else:
         bot.send(caption)
     state.setdefault("pic_sent", {})[iso] = ivs
 
@@ -656,7 +717,7 @@ def check_site(state, bot, now, fixture):
             lines.append("\n" + address_msg(cur["address"]))
         bot.send("\n".join(lines))
         for d in sorted(new_sched):
-            send_day(bot, d, new_sched[d], "📅 %s:\n%s" % (fmt_day(d), fmt_ivs(new_sched[d])), cur, state)
+            send_day(bot, d, new_sched[d], day_text("📅 %s:" % fmt_day(d), new_sched[d]), cur, state)
     else:
         old_sched = {d: v for d, v in (prev.get("schedule") or {}).items() if d >= today}
         if prev.get("mode") != cur["mode"]:
@@ -681,7 +742,7 @@ def check_site(state, bot, now, fixture):
         for d in sorted(set(old_sched) | set(new_sched)):
             if d not in old_sched:
                 send_day(bot, d, new_sched[d],
-                         "📅 Графік на %s:\n%s" % (fmt_day(d), fmt_ivs(new_sched[d])), cur, state)
+                         day_text("📅 Графік на %s:" % fmt_day(d), new_sched[d]), cur, state)
             elif d not in new_sched:
                 bot.send("⚠️ Графік на %s прибрали з сайту. Сповіщення за ним вимкнено, "
                          "перевірте вручну:\n%s" % (fmt_day(d), SITE_URL))
@@ -698,12 +759,15 @@ def check_site(state, bot, now, fixture):
         if d < state["pic_since"] or pics.get(d) == new_sched[d]:
             continue
         png = _render_safe(d, new_sched[d], cur)
-        if png and not bot.send_photo(png, "📅 Графік на %s:\n%s" % (fmt_day(d), fmt_ivs(new_sched[d])),
-                                      name="grafik-" + d):
-            continue            # Telegram не прийняв - спробуємо наступного запуску
+        if png:
+            if not bot.send_photo(png, day_text("📅 Графік на %s:" % fmt_day(d), new_sched[d]),
+                                  name="grafik-" + d):
+                continue        # Telegram не прийняв - спробуємо наступного запуску
+            state.setdefault("pic_time", {})[d] = bot.now().isoformat()
         pics[d] = new_sched[d]
     yday_iso = (now.date() - timedelta(days=1)).isoformat()
     state["pic_sent"] = {d: v for d, v in pics.items() if d >= yday_iso}
+    state["pic_time"] = {d: v for d, v in (state.get("pic_time") or {}).items() if d >= yday_iso}
 
     # давно не оновлювався? дні тижня тоді можуть бути з минулого тижня
     if cur["updated"]:
@@ -730,13 +794,19 @@ def pending_events(state, now):
     ev = []
     for i, (s, e) in enumerate(ivs):
         nxt = ivs[i + 1] if i + 1 < len(ivs) else None
+        if (e - s >= timedelta(hours=CHARGE_MIN_HOURS) and key("charge", s) not in sent and now < s):
+            t = s - timedelta(minutes=CHARGE_LEAD_MIN)
+            if i > 0:
+                t = max(t, ivs[i - 1][1])      # не раніше, ніж світло з'явиться
+            ev.append((t, "charge", (s, e), nxt))
         if key("warn", s) not in sent and now < s:
             ev.append((s - timedelta(minutes=WARN_MINUTES), "warn", (s, e), nxt))
         if key("off", s) not in sent and now < e:
             ev.append((s, "off", (s, e), nxt))
         if key("on", e) not in sent and now < e + ON_GRACE:
             ev.append((e, "on", (s, e), nxt))
-    return sorted(ev, key=lambda x: x[0])
+    order = {"on": 0, "charge": 1, "warn": 2, "off": 3}
+    return sorted(ev, key=lambda x: (x[0], order[x[1]]))
 
 
 def fire(state, bot, now, kind, iv, nxt):
@@ -744,18 +814,64 @@ def fire(state, bot, now, kind, iv, nxt):
     if kind == "warn":
         left = max(1, math.ceil((s - now).total_seconds() / 60))
         bot.send("⏳ До відключення залишилось %d хв!\nВимкнуть %s, увімкнуть %s."
-                 % (left, fmt_dt(s, now), fmt_dt(e, now, end=True)))
+                 % (left, fmt_dt(s, now), fmt_dt(e, now, end=True)), loud=True)
         state.setdefault("sent", []).append(key("warn", s))
+    elif kind == "charge":
+        bot.send("🔋 Попереду довге відключення: %s без світла, %s до %s.\n"
+                 "Зарядіть телефони, павербанки й ліхтарики."
+                 % (fmt_td(e - s), fmt_dt(s, now).replace("о ", "з ", 1),
+                    fmt_dt(e, now, end=True).replace("о ", "", 1)))
+        state.setdefault("sent", []).append(key("charge", s))
     elif kind == "off":
         bot.send("🔴 Відключення за графіком з %s.\nСвітло увімкнуть %s."
                  % (s.strftime("%H:%M"), fmt_dt(e, now, end=True)))
         state.setdefault("sent", []).extend([key("off", s), key("warn", s)])
     else:
-        tail = ("Наступне відключення %s." % fmt_dt(nxt[0], now)) if nxt \
-            else "Наступних відключень у графіку поки немає."
         hhmm = "24:00" if (e.hour, e.minute) == (0, 0) else e.strftime("%H:%M")
+        if nxt:
+            window = nxt[0] - e
+            tail = "Наступне відключення %s." % fmt_dt(nxt[0], now)
+            if window >= timedelta(hours=WASH_MIN_HOURS):
+                tail += "\n🧺 Світло буде %s — вистачить на прання, бойлер і зарядку." % fmt_td(window)
+            else:
+                tail += "\n⚡ Світло лише на %s — довге прання краще не запускати." % fmt_td(window)
+        else:
+            tail = "Наступних відключень у графіку поки немає."
         bot.send("🟢 Світло мають увімкнути (%s).\n%s" % (hhmm, tail))
         state.setdefault("sent", []).append(key("on", e))
+
+
+def evening_announce(state, bot, now):
+    """Щовечора: картинка й підсумок на завтра (якщо його щойно не надсилали)."""
+    at = announce_minutes()
+    cur = state.get("parsed")
+    if at is None or cur is None or not state.get("active", True):
+        return
+    if now.hour * 60 + now.minute < at:
+        return
+    tmr = (now.date() + timedelta(days=1)).isoformat()
+    if state.get("announced") == tmr:
+        return
+    sched = (state.get("schedule") or {}).get(tmr)
+    if sched is None:
+        if now.hour * 60 + now.minute >= at + 60 and state.get("announce_missing") != tmr:
+            bot.send("🌙 Графіка на завтра (%s) ще немає. Надішлю, щойно з'явиться." % fmt_day(tmr))
+            state["announce_missing"] = tmr
+        return
+    state["announced"] = tmr
+    sent_at = (state.get("pic_time") or {}).get(tmr)
+    if not sent_at and (state.get("pic_sent") or {}).get(tmr) == sched:
+        return                      # графік на завтра вже надсилали (час не відомий) - не дублюємо
+    evening = datetime.combine(now.date(), datetime.min.time(), TZ) + timedelta(minutes=at - 180)
+    if sent_at:
+        try:
+            if datetime.fromisoformat(sent_at) >= evening:
+                return              # картинку на завтра надіслали цього вечора - не дублюємо
+        except ValueError:
+            pass
+    d = date.fromisoformat(tmr)
+    send_day(bot, tmr, sched, day_text("🌙 Завтра, %s (%s):" % (fmt_day(tmr), WEEKDAYS_UA[d.weekday()]),
+                                       sched), cur, state)
 
 
 def main():
@@ -784,6 +900,7 @@ def main():
     clock = (lambda: fake) if fake else (lambda: datetime.now(TZ))
     started = clock()
     bot = Bot(a.dry_run)
+    bot.now = clock
 
     try:
         with open(STATE_FILE, encoding="utf-8") as f:
@@ -802,6 +919,7 @@ def main():
 
     try:
         check_site(state, bot, started, fixture)
+        evening_announce(state, bot, started)
         while True:
             now = clock()
             ev = pending_events(state, now)
