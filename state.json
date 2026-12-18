@@ -1,6 +1,6 @@
 {
  "active": true,
- "fetch_fails": 1,
+ "fetch_fails": 2,
  "first_fail_alert": true,
  "parse_alert": false,
  "parsed": {
