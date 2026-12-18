@@ -43,6 +43,7 @@ ON_GRACE = timedelta(minutes=60)    # скільки ще актуальне "с
 FETCH_FAILS_ALERT = 12              # стільки невдалих спроб поспіль -> попередження
 STALE_DAYS = 4                      # графік давно не оновлювався
 MAX_RESPONSE_BYTES = 2 * 1024 * 1024
+RETRY_PAUSES = (5, 15, 30, 60)      # паузи між повторами, якщо сайт не відповів
 MAX_MSG = 3500
 
 MONTHS = ["січня", "лютого", "березня", "квітня", "травня", "червня", "липня",
@@ -113,7 +114,8 @@ def api_get(path, params=None):
         "Accept-Language": "uk,en;q=0.8",
     })
     last = None
-    for attempt in range(3):
+    pauses = RETRY_PAUSES
+    for attempt in range(len(pauses) + 1):
         try:
             with urllib.request.urlopen(req, timeout=30) as r:
                 final = urllib.parse.urlsplit(r.geturl())
@@ -125,8 +127,13 @@ def api_get(path, params=None):
                 return json.loads(body.decode("utf-8"))
         except Exception as e:  # noqa
             last = e
-            if attempt < 2:
-                time.sleep(5)
+            code = getattr(e, "code", None)
+            if code is not None and 400 <= code < 500 and code not in (408, 429):
+                break           # помилка запиту, повтор не допоможе
+            if attempt < len(pauses):
+                print("Сайт не відповів (%s), повтор через %d с" % (safe(e, 60), pauses[attempt]),
+                      flush=True)
+                time.sleep(pauses[attempt])
     raise last
 
 
@@ -402,8 +409,9 @@ def check_site(state, bot, now, fixture):
               % (state["fetch_fails"], safe(e, 200)))
         if state.get("parsed") is None and not state.get("first_fail_alert"):
             state["first_fail_alert"] = True
-            bot.send("⚠️ Не можу отримати дані з сайту (%s). Перевірте інтернет на телефоні.\n%s"
-                     % (safe(type(e).__name__, 40), SITE_URL))
+            bot.send("⚠️ Поки не вдається отримати графік із сайту (%s). "
+                     "Бот пробуватиме далі й напише, щойно вийде.\n%s"
+                     % (safe(e, 60), SITE_URL))
         elif state["fetch_fails"] == FETCH_FAILS_ALERT:
             bot.send("⚠️ Сайт з графіками недоступний уже приблизно годину. "
                      "Сповіщення поки йдуть за останнім відомим графіком.\n" + SITE_URL)
