@@ -1,5 +1,6 @@
 {
  "active": true,
+ "announce_missing": "2026-12-20",
  "announced": "2026-12-19",
  "fetch_fails": 0,
  "first_fail_alert": true,
