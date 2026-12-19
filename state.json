@@ -1,7 +1,7 @@
 {
  "active": true,
  "announced": "2026-12-19",
- "fetch_fails": 1,
+ "fetch_fails": 0,
  "first_fail_alert": true,
  "parse_alert": false,
  "parsed": {
@@ -78,6 +78,7 @@
   ]
  },
  "sent": [
+  "charge|2026-12-19T06:30",
   "off|2026-12-18T09:30",
   "off|2026-12-18T23:30",
   "on|2026-12-18T16:30",
