@@ -2,7 +2,7 @@
  "active": true,
  "announce_missing": "2026-12-20",
  "announced": "2026-12-22",
- "fetch_fails": 0,
+ "fetch_fails": 1,
  "first_fail_alert": true,
  "parse_alert": false,
  "parsed": {
