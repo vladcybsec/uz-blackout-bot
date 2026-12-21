@@ -2,7 +2,7 @@
  "active": true,
  "announce_missing": "2026-12-20",
  "announced": "2026-12-21",
- "fetch_fails": 0,
+ "fetch_fails": 1,
  "first_fail_alert": true,
  "parse_alert": false,
  "parsed": {
@@ -123,6 +123,7 @@
   "warn|2026-12-19T10:00",
   "warn|2026-12-20T07:00",
   "warn|2026-12-20T10:00",
-  "warn|2026-12-20T19:00"
+  "warn|2026-12-20T19:00",
+  "warn|2026-12-21T06:30"
  ]
 }
