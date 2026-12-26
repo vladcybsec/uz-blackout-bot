@@ -26,6 +26,7 @@ import time
 import urllib.parse
 import urllib.request
 from datetime import date, datetime, timedelta, timezone, tzinfo
+from html.parser import HTMLParser
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 API_BASE = "https://energy.uz.gov.ua"
@@ -39,6 +40,9 @@ QUIET = (os.environ.get("QUIET") or "").strip() not in ("", "0")
 INFOGRAPHIC = (os.environ.get("INFOGRAPHIC") or "1").strip() not in ("", "0")
 PREVIEW_DIR = os.environ.get("PREVIEW_DIR")  # для --dry-run: куди зберігати картинки
 QUIET_HOURS = (os.environ.get("QUIET_HOURS") or "23:00-07:00").strip()   # "off" - вимкнути
+NEWS_CHANNELS = (os.environ.get("NEWS_CHANNELS") or "off").strip()   # напр. "dtek_ua"; типово вимкнено
+NEWS_REGION_WORDS = (os.environ.get("NEWS_REGION_WORDS") or "Дніпр").strip()
+NEWS_FIXTURE = os.environ.get("NEWS_FIXTURE")       # для перевірки: HTML замість t.me
 ANNOUNCE_AT = (os.environ.get("ANNOUNCE_AT") or "20:00").strip()          # "off" - вимкнути
 CHARGE_MIN_HOURS = float(os.environ.get("CHARGE_MIN_HOURS") or 4)   # нагадувати перед довшими
 CHARGE_LEAD_MIN = int(os.environ.get("CHARGE_LEAD_MIN") or 60)      # за скільки хвилин
@@ -585,7 +589,47 @@ def setup():
 
 # ---------- розбір відповіді API ----------
 
-def parse_result(res, region_emergency, today):
+def _truthy(v):
+    if v is True:
+        return True
+    if isinstance(v, (int, float)) and not isinstance(v, bool):
+        return v == 1
+    return isinstance(v, str) and v.strip().lower() in ("1", "true", "yes")
+
+
+def emergency_flags(res, regions, region_id):
+    """(екстрені в області, екстрені в черзі) - з будь-якого місця, де сайт це позначає.
+    Сайт уже раз змінював формат: спершу is_emergency у списку областей,
+    з грудня 2026 - region_emergency у відповіді пошуку."""
+    region = queue = False
+    if isinstance(res, dict):
+        for k, v in res.items():
+            kl = str(k).lower()
+            if kl == "address_status":
+                continue                                   # аварія за адресою - окремо
+            if "emergency" in kl and _truthy(v):
+                if "queue" in kl:
+                    queue = True
+                else:
+                    region = True
+            if isinstance(v, str) and "emergency" in v.lower() and kl in ("status", "queue_status",
+                                                                          "region_status"):
+                if "region" in v.lower():
+                    region = True
+                else:
+                    queue = True
+        reg = res.get("region")
+        if isinstance(reg, dict) and any("emergency" in str(k).lower() and _truthy(v)
+                                         for k, v in reg.items()):
+            region = True
+    for r in regions or []:
+        if isinstance(r, dict) and r.get("id") == region_id and any(
+                "emergency" in str(k).lower() and _truthy(v) for k, v in r.items()):
+            region = True
+    return region, queue
+
+
+def parse_result(res, region_emergency, today, queue_emergency=False):
     """Зводить відповідь /api/outages/search до простого вигляду."""
     if not isinstance(res, dict) or "status" not in res:
         raise ValueError("сайт повернув дані в незнайомому форматі")
@@ -609,7 +653,8 @@ def parse_result(res, region_emergency, today):
             updated = u
     if region_emergency:
         mode = "region_emergency"
-    elif res.get("queue_status") == "queue_emergency" or res.get("status") == "queue_emergency":
+    elif queue_emergency or res.get("queue_status") == "queue_emergency" \
+            or res.get("status") == "queue_emergency":
         mode = "queue_emergency"
     else:
         mode = "schedule"
@@ -629,6 +674,7 @@ def parse_result(res, region_emergency, today):
         "updated": updated.isoformat() if updated else None,
         "address": address,
         "rem_only": rem_only,
+        "api_keys": sorted(str(k) for k in res.keys())[:30],   # щоб помітити зміни формату сайту
     }
 
 
@@ -684,10 +730,9 @@ def check_site(state, bot, now, fixture):
         bot.send("✅ Сайт з графіками знову доступний.")
     state["fetch_fails"] = 0
 
-    region_emergency = any(isinstance(r, dict) and r.get("id") == addr["region_id"]
-                           and r.get("is_emergency") for r in (regions or []))
+    region_emergency, queue_emergency = emergency_flags(res, regions, addr["region_id"])
     try:
-        cur = parse_result(res, region_emergency, now.date())
+        cur = parse_result(res, region_emergency, now.date(), queue_emergency)
     except ValueError as e:
         print("Не вдалося розібрати відповідь: %s" % safe(e, 200))
         if not state.get("parse_alert"):
@@ -723,20 +768,20 @@ def check_site(state, bot, now, fixture):
         if prev.get("mode") != cur["mode"]:
             if cur["mode"] == "region_emergency":
                 bot.send("🚨 В області введено екстрені відключення (вказівка «Укренерго»). "
-                         "Графіки зараз не діють, сповіщення за графіком призупинено.")
+                         "Графіки зараз не діють, сповіщення за графіком призупинено.", loud=True)
             elif cur["mode"] == "queue_emergency":
                 bot.send("🚨 Графік вашої черги зараз не діє через екстрене відключення. "
-                         "Сповіщення за графіком призупинено.")
+                         "Сповіщення за графіком призупинено.", loud=True)
             else:
                 parts = ["✅ Екстрені відключення скасовано, знову діє графік."]
                 parts += ["📅 %s:\n%s" % (fmt_day(d), fmt_ivs(new_sched[d])) for d in sorted(new_sched)]
-                bot.send("\n\n".join(parts))
+                bot.send("\n\n".join(parts), loud=True)
         if prev.get("queues") != cur["queues"] and cur["queues"]:
             bot.send("ℹ️ Змінилася черга для вашої адреси: %s → %s"
                      % (", ".join(prev.get("queues") or []) or "—", ", ".join(cur["queues"])))
         if prev.get("address") != cur["address"]:
             if cur["address"]:
-                bot.send(address_msg(cur["address"]))
+                bot.send(address_msg(cur["address"]), loud=cur["address"]["status"] == "address_emergency")
             elif (prev.get("address") or {}).get("status") == "address_emergency":
                 bot.send("✅ Аварійне відключення за вашою адресою завершено (за даними сайту).")
         for d in sorted(set(old_sched) | set(new_sched)):
@@ -841,6 +886,118 @@ def fire(state, bot, now, kind, iv, nxt):
         state.setdefault("sent", []).append(key("on", e))
 
 
+# ---------- офіційні новини (публічні Telegram-канали) ----------
+
+NEWS_RE = re.compile(r"екстрен|аварійн\w*\s+відключ|ГАВ\b|графік\w*\s+(?:наразі\s+|зараз\s+)?не\s+"
+                     r"(?:діють|працюють|застосов)|поверта\w*[^.]{0,40}графік|графік\w*[^.]{0,30}поверта",
+                     re.I)
+
+
+class _TgPage(HTMLParser):
+    """Пости з публічної сторінки t.me/s/<канал>: номер, час, текст."""
+
+    def __init__(self):
+        super().__init__(convert_charrefs=True)
+        self.posts, self.cur, self.depth, self.text_depth, self.buf = {}, None, 0, None, []
+
+    def handle_starttag(self, tag, attrs):
+        a = dict(attrs)
+        cls = a.get("class") or ""
+        if tag == "div":
+            self.depth += 1
+            if a.get("data-post") and "tgme_widget_message" in cls:
+                try:
+                    self.cur = int(a["data-post"].rsplit("/", 1)[1])
+                except ValueError:
+                    self.cur = None
+                if self.cur is not None:
+                    self.posts.setdefault(self.cur, {"text": "", "time": None})
+            elif self.cur is not None and "tgme_widget_message_text" in cls and self.text_depth is None:
+                self.text_depth, self.buf = self.depth, []
+        elif tag == "br" and self.text_depth is not None:
+            self.buf.append("\n")
+        elif tag == "time" and self.cur is not None and a.get("datetime"):
+            if not self.posts[self.cur]["time"]:
+                self.posts[self.cur]["time"] = a["datetime"]
+
+    def handle_endtag(self, tag):
+        if tag == "div":
+            if self.text_depth is not None and self.depth == self.text_depth:
+                self.posts[self.cur]["text"] = "".join(self.buf).strip()   # останній блок тексту - сам пост
+                self.text_depth = None
+            self.depth -= 1
+
+    def handle_data(self, data):
+        if self.text_depth is not None:
+            self.buf.append(data)
+
+
+def fetch_channel(channel):
+    if NEWS_FIXTURE:
+        with open(NEWS_FIXTURE, encoding="utf-8") as f:
+            html = f.read()
+    else:
+        req = urllib.request.Request("https://t.me/s/" + urllib.parse.quote(channel), headers={
+            "User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/126.0 Safari/537.36",
+            "Accept-Language": "uk,en;q=0.8"})
+        with urllib.request.urlopen(req, timeout=30) as r:
+            host = (urllib.parse.urlsplit(r.geturl()).hostname or "").lower()
+            if host != "t.me":
+                raise RuntimeError("неочікуване перенаправлення")
+            html = r.read(MAX_RESPONSE_BYTES).decode("utf-8", errors="replace")
+    p = _TgPage()
+    p.feed(html)
+    return p.posts
+
+
+def news_relevant(text):
+    words = [w.strip().lower() for w in NEWS_REGION_WORDS.split(",") if w.strip()]
+    low = text.lower()
+    return bool(text) and any(w in low for w in words) and bool(NEWS_RE.search(text))
+
+
+def check_news(state, bot, now):
+    """Пересилає з офіційних каналів пости про екстрені відключення у вашому регіоні."""
+    if NEWS_CHANNELS.lower() in ("off", "0", "no", ""):
+        return
+    seen = state.setdefault("news_last", {})
+    for channel in [c.strip().lstrip("@") for c in NEWS_CHANNELS.split(",") if c.strip()]:
+        if not re.match(r"^[A-Za-z0-9_]{4,64}$", channel):
+            continue
+        try:
+            posts = fetch_channel(channel)
+        except Exception as e:  # noqa - новини не повинні ламати основне
+            print("Канал %s недоступний: %s" % (channel, safe(e, 80)), flush=True)
+            continue
+        if not posts:
+            continue
+        last = seen.get(channel)
+        if last is None:
+            # перший запуск: не засипаємо старими постами, беремо лише свіжі (за 6 год)
+            fresh = []
+            for pid, p in posts.items():
+                try:
+                    t = datetime.fromisoformat(p["time"].replace("Z", "+00:00")) if p["time"] else None
+                except ValueError:
+                    t = None
+                if t and now - t <= timedelta(hours=6):
+                    fresh.append(pid)
+            new_ids = sorted(fresh)
+        else:
+            new_ids = sorted(pid for pid in posts if pid > last)
+        for pid in new_ids:
+            text = posts[pid]["text"]
+            if not news_relevant(text):
+                continue
+            body = "\n".join(safe(line, 400) for line in text.splitlines() if line.strip())
+            if len(body) > 900:
+                body = body[:900].rsplit(" ", 1)[0] + "…"
+            bot.send("📢 Офіційно (t.me/%s):\n\n%s\n\nДжерело: https://t.me/%s/%d\n\n"
+                     "ℹ️ Ваш графік — від Укрзалізниці. Під час екстрених відключень він може не діяти, "
+                     "зважайте на фактичну ситуацію." % (channel, body, channel, pid), loud=True)
+        seen[channel] = max(posts)
+
+
 def evening_announce(state, bot, now):
     """Щовечора: картинка й підсумок на завтра (якщо його щойно не надсилали)."""
     at = announce_minutes()
@@ -919,6 +1076,7 @@ def main():
 
     try:
         check_site(state, bot, started, fixture)
+        check_news(state, bot, started)
         evening_announce(state, bot, started)
         while True:
             now = clock()
