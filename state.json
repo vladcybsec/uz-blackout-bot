@@ -1,5 +1,5 @@
 {
- "active": true,
+ "active": false,
  "announce_missing": "2026-12-20",
  "announced": "2026-12-27",
  "fetch_fails": 0,
@@ -7,7 +7,15 @@
  "parse_alert": false,
  "parsed": {
   "address": null,
-  "mode": "schedule",
+  "api_keys": [
+   "address_status",
+   "address_type",
+   "queue_status",
+   "queues",
+   "region_emergency",
+   "status"
+  ],
+  "mode": "region_emergency",
   "queues": [
    "3.1"
   ],
