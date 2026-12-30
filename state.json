@@ -1,5 +1,5 @@
 {
- "active": true,
+ "active": false,
  "announce_missing": "2026-12-20",
  "announced": "2026-12-30",
  "fetch_fails": 0,
@@ -15,7 +15,7 @@
    "region_emergency",
    "status"
   ],
-  "mode": "schedule",
+  "mode": "region_emergency",
   "queues": [
    "3.1"
   ],
@@ -97,7 +97,6 @@
  "sent": [
   "off|2026-12-28T14:30",
   "off|2026-12-29T22:00",
-  "on|2026-12-28T07:30",
   "on|2026-12-28T18:00",
   "on|2026-12-30T00:00",
   "warn|2026-12-28T14:30",
